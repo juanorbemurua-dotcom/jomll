@@ -1502,21 +1502,67 @@ async function cargarPDFManual(event) {
         }
     }
 
+    // Hándicap desde la ficha PDF de la RFEG (api.rfeg.es/files/summaryhandicap/{id}.pdf,
+    // CORS abierto). Desde dic-2026 el buscador JSON de rfegolf.es responde 403 a
+    // cualquier web que no sea la suya (CloudFront), así que esta es la vía principal.
+    // Del PDF salen "FEDERADO:APELLIDOS, NOMBRE (id)", "FECHA:dd/mm/aaaa" y
+    // "NUEVO HÁNDICAP: X.X" (última página).
+    async function buscarEnRFEGPdf(licencia) {
+        await cargarPDFJS();
+        const licM = licencia.match(/^[A-Z]{2}\d{2}(.+)$/i);
+        const id = licM ? licM[1].toLowerCase() : licencia.replace(/\D/g, '').slice(-6);
+        let buf;
+        try {
+            const res = await fetchTimeout(`https://api.rfeg.es/files/summaryhandicap/${id}.pdf`, 15000);
+            if (res.status === 404 || res.status === 500) {
+                const err = new Error(`No se encontró "${licencia}" en la RFEG.`);
+                err.noEncontrado = true;
+                throw err;
+            }
+            if (!res.ok) throw new Error('bad status ' + res.status);
+            buf = await res.arrayBuffer();
+        } catch (e) {
+            if (e.noEncontrado) throw e;
+            console.error(`[RFEG PDF ${licencia}] fallo de red:`, e);
+            throw new Error('No se pudo conectar con la RFEG.');
+        }
+        if (buf.byteLength < 1000) {
+            const err = new Error(`No se encontró "${licencia}" en la RFEG.`);
+            err.noEncontrado = true;
+            throw err;
+        }
+        const items = await extraerItemsPDF(buf);
+        const texto = [...items].sort((a, b) => a.page - b.page || a.y - b.y || a.x - b.x).map(i => i.str).join(' ');
+        const mh = texto.match(/NUEVO\s*H.NDICAP:?\s*([+-]?\d+(?:[,.]\d+)?)/i);
+        if (!mh) {
+            const err = new Error(`La ficha RFEG de "${licencia}" no trae hándicap.`);
+            err.noEncontrado = true;
+            throw err;
+        }
+        let hcpAct = parseFloat(mh[1].replace(',', '.').replace('+', ''));
+        if (mh[1].startsWith('+')) hcpAct = -Math.abs(hcpAct); // hándicap "plus" = negativo
+        const capital = s => s.toLowerCase().split(/\s+/).filter(Boolean)
+            .map(w => ['de', 'del', 'la', 'las', 'los', 'y'].includes(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        let nombre = '';
+        const mn = texto.match(/FEDERADO:\s*(.+?)\s*\(\s*\w+\s*\)/i);
+        if (mn) {
+            const [ape, nom] = mn[1].split(',').map(s => s.trim());
+            nombre = capital(nom ? `${nom} ${ape}` : ape);
+        }
+        const mf = texto.match(/FECHA:\s*(\d{2}\/\d{2}\/\d{4})/i);
+        return { nombre, hcpAct, fechaMod: mf ? mf[1] : '' };
+    }
+
     async function buscarEnRFEG(licencia) {
-        // API oficial de la RFEG (buscador de la web "Consulta tu Hándicap") -- JSON
-        // directo, sin necesidad de proxy CORS: el servidor responde
-        // Access-Control-Allow-Origin reflejando cualquier origen. Reemplaza al scraping
-        // de ServicioHandicap.aspx vía proxies públicos (corsproxy.io/allorigins/
-        // thingproxy), que era el punto más frágil de esta función.
+        // 1º el buscador JSON de rfegolf.es (rápido); si falla (403 desde dic-2026), la ficha PDF.
         const url = `https://rfegolf.es/wp-json/handicap-search/v1/search?q=${encodeURIComponent(licencia)}`;
         let json;
         try {
-            const res = await fetchTimeout(url, 10000);
+            const res = await fetchTimeout(url, 6000);
             if (!res.ok) throw new Error('bad status');
             json = await res.json();
         } catch (e) {
-            console.error(`[RFEG ${licencia}] fallo de red:`, e);
-            throw new Error('No se pudo conectar con la RFEG.');
+            return await buscarEnRFEGPdf(licencia);
         }
 
         const hits = json?.data?.hits || [];
@@ -1605,12 +1651,12 @@ async function cargarPDFManual(event) {
                 try {
                     const { nombre, hcpAct, fechaMod } = await buscarEnRFEGConReintentos(j.licencia, 5, (intento) => { btn.textContent = `↻ Actualizando ${i + 1}/${jugadores.length}${intento > 1 ? ` (reint. ${intento}/5)` : ""}...`; });
                     jugadores[i].hcpAct = hcpAct;
-                    jugadores[i].nombre = nombre;
-                    jugadores[i].fechaMod = fechaMod || '';
+                    if (nombre) jugadores[i].nombre = nombre;
+                    jugadores[i].fechaMod = fechaMod || jugadores[i].fechaMod || '';
 
                     // Sincronizar JUGADORES_ACT con el hcp actual recién obtenido
                     const jActWeb = JUGADORES_ACT.find(ja => ja.licencia.toUpperCase() === j.licencia.toUpperCase());
-                    if (jActWeb) { jActWeb.hcpAct = hcpAct; jActWeb.nombre = nombre; }
+                    if (jActWeb) { jActWeb.hcpAct = hcpAct; if (nombre) jActWeb.nombre = nombre; }
 
                     ok++;
                 } catch {

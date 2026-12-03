@@ -1012,6 +1012,64 @@ async function cargarPDFManual(event) {
         }
     }
 
+    // Hándicap desde la ficha PDF de la RFEG (api.rfeg.es/files/summaryhandicap/{id}.pdf,
+    // CORS abierto). Desde dic-2026 el buscador JSON de rfegolf.es responde 403 a cualquier
+    // web que no sea la suya (CloudFront), así que buscarEnRFEG cae aquí. Autónoma: carga
+    // pdf.js ella misma. Del PDF salen "FEDERADO:APELLIDOS, NOMBRE (id)", "FECHA:dd/mm/aaaa"
+    // y "NUEVO HÁNDICAP: X.X". No trae el género (queda el que ya tenga el jugador).
+    async function buscarEnRFEGPdf(licencia) {
+        if (!window.pdfjsLib) {
+            await new Promise((res, rej) => {
+                const s = document.createElement('script');
+                s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+                s.onload = res; s.onerror = rej;
+                document.head.appendChild(s);
+            });
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        }
+        const noEncontrado = () => { const e = new Error(`No se encontró "${licencia}" en la RFEG.`); e.noEncontrado = true; return e; };
+        const licM = licencia.match(/^[A-Z]{2}\d{2}(.+)$/i);
+        const id = licM ? licM[1].toLowerCase() : licencia.replace(/\D/g, '').slice(-6);
+        let buf;
+        try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 15000);
+            const res = await fetch(`https://api.rfeg.es/files/summaryhandicap/${id}.pdf`, { signal: ctrl.signal }).finally(() => clearTimeout(t));
+            if (res.status === 404 || res.status === 500) throw noEncontrado();
+            if (!res.ok) throw new Error('bad status ' + res.status);
+            buf = await res.arrayBuffer();
+        } catch (e) {
+            if (e.noEncontrado) throw e;
+            console.error(`[RFEG PDF ${licencia}] fallo de red:`, e);
+            throw new Error('No se pudo conectar con la RFEG.');
+        }
+        if (buf.byteLength < 1000) throw noEncontrado();
+        const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+        const partes = [];
+        for (let p = 1; p <= pdf.numPages; p++) {
+            const page = await pdf.getPage(p);
+            const vp = page.getViewport({ scale: 1 });
+            const cont = await page.getTextContent();
+            for (const it of cont.items) if (it.str.trim()) partes.push({ s: it.str.trim(), p, y: Math.round(vp.height - it.transform[5]), x: Math.round(it.transform[4]) });
+        }
+        const texto = partes.sort((a, b) => a.p - b.p || a.y - b.y || a.x - b.x).map(i => i.s).join(' ');
+        const mh = texto.match(/NUEVO\s*H.NDICAP:?\s*([+-]?\d+(?:[,.]\d+)?)/i);
+        if (!mh) throw noEncontrado();
+        let hcpAct = parseFloat(mh[1].replace(',', '.').replace('+', ''));
+        if (mh[1].startsWith('+')) hcpAct = -Math.abs(hcpAct); // hándicap "plus" = negativo
+        const capital = s => s.toLowerCase().split(/\s+/).filter(Boolean)
+            .map(w => ['de', 'del', 'la', 'las', 'los', 'y'].includes(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        let nombre = '';
+        const mn = texto.match(/FEDERADO:\s*(.+?)\s*\(\s*\w+\s*\)/i);
+        if (mn) {
+            const [ape, nom] = mn[1].split(',').map(s => s.trim());
+            nombre = capital(nom ? `${nom} ${ape}` : ape);
+        }
+        const mf = texto.match(/FECHA:\s*(\d{2}\/\d{2}\/\d{4})/i);
+        return { nombre, hcpAct, fechaMod: mf ? mf[1] : '' };
+    }
+
     async function buscarEnRFEG(licencia) {
         // API oficial de la RFEG (buscador de la web "Consulta tu Hándicap") -- JSON
         // directo, sin necesidad de proxy CORS: el servidor responde
@@ -1024,8 +1082,8 @@ async function cargarPDFManual(event) {
             const res = await fetchTimeout(url, 10000);
             if (!res.ok) throw new Error('bad status');
             json = await res.json();
-        } catch {
-            throw new Error('No se pudo conectar con la RFEG.');
+        } catch (e) {
+            return await buscarEnRFEGPdf(licencia); // buscador JSON caído/bloqueado -> ficha PDF
         }
 
         const hits = json?.data?.hits || [];
